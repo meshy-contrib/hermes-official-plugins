@@ -11,6 +11,7 @@ import io
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -133,16 +134,18 @@ def test_gallery_includes_image_sets_expiry_and_local_fallback(api, monkeypatch)
     monkeypatch.setattr(api, "_api_key", lambda: "offline-test-key")
     monkeypatch.setattr(api.time, "time", lambda: 1000)
     records = {
-        "/openapi/v1/image-to-3d": [{"id": _TASK, "status": "SUCCEEDED", "created_at": 100,
+        "image-to-3d": [{"id": _TASK, "status": "SUCCEEDED", "created_at": 100,
                                     "expires_at": 999000, "consumed_credits": 15,
-                                    "model_urls": {"glb": "https://assets.meshy.ai/ship.glb"}}],
-        "/openapi/v1/text-to-image": [{"id": image_id, "status": "SUCCEEDED", "created_at": 200,
+                                    "output": {"model_urls": {"glb": "https://assets.meshy.ai/ship.glb"}}}],
+        "text-to-image": [{"id": image_id, "status": "SUCCEEDED", "created_at": 200,
                                       "expires_at": 1100000, "consumed_credits": 3,
-                                      "image_urls": ["https://assets.meshy.ai/front.png", "https://assets.meshy.ai/back.png"]}],
-        "/openapi/v1/image-to-image": [{"id": image2_id, "status": "SUCCEEDED", "created_at": 300,
-                                       "expires_at": 0, "image_urls": ["https://assets.meshy.ai/edit.png"]}],
+                                      "output": {"image_urls": ["https://assets.meshy.ai/front.png", "https://assets.meshy.ai/back.png"]}}],
+        "image-to-image": [{"id": image2_id, "status": "SUCCEEDED", "created_at": 300,
+                                       "expires_at": 0, "output": {"image_urls": ["https://assets.meshy.ai/edit.png"]}}],
     }
-    monkeypatch.setattr(api, "_meshy_get", lambda path, *_a, **_k: records.get(path.split("?")[0], []))
+    def get(path, *_a, **_k):
+        return {"data": records.get(_task_filter(path), []), "has_more": False}
+    monkeypatch.setattr(api, "_meshy_get", get)
     result = api.models(limit=10)["models"]
     assert [r["task_id"] for r in result] == [image2_id, image_id, _TASK]
     model, image, edited = result[2], result[1], result[0]
@@ -230,11 +233,16 @@ def test_provenance_keeps_what_made_a_model_and_never_a_signed_url(api, monkeypa
     assert api.details(parent)["session_id"] == "sess-1"
 
 
+def _task_filter(path):
+    endpoint, _, query = path.partition("?")
+    return urllib.parse.parse_qs(query).get("type", [""])[0] if endpoint == "/openapi/v2/tasks" else ""
+
+
 def test_image_details_recovers_provider_prompt_without_local_provenance(api, monkeypatch):
     monkeypatch.setattr(api, "_api_key", lambda: "offline-test-key")
     def get(path, *_a, **_k):
-        if path == f"/openapi/v1/text-to-image/{_TASK}":
-            return {"id": _TASK, "type": "text-to-image", "prompt": "low poly mech concept"}
+        if path == f"/openapi/v2/tasks/{_TASK}":
+            return {"id": _TASK, "type": "text-to-image", "input": {"prompt": "low poly mech concept"}}
         raise urllib.error.HTTPError(path, 404, "missing", {}, None)
     monkeypatch.setattr(api, "_meshy_get", get)
     assert api.details(_TASK)["prompt"] == "low poly mech concept"
@@ -244,12 +252,12 @@ def test_gallery_hides_expired_unsaved_assets_and_deduplicates_tasks(api, monkey
     monkeypatch.setattr(api, "_api_key", lambda: "offline-test-key")
     monkeypatch.setattr(api.time, "time", lambda: 1000)
     current = {"id": _TASK, "type": "image-to-image", "status": "SUCCEEDED", "created_at": 100,
-               "expires_at": 2000000, "image_urls": ["https://assets.meshy.ai/current.png"]}
+               "expires_at": 2000000, "output": {"image_urls": ["https://assets.meshy.ai/current.png"]}}
     old = {**current, "id": "01a15965-4a40-718b-8912-4046ede4837f", "created_at": 200,
            "expires_at": 999000}
     def get(path, *_a, **_k):
-        if path.split("?")[0] in {"/openapi/v1/text-to-image", "/openapi/v1/image-to-image"}:
-            return [old, current]
+        if _task_filter(path) in {"text-to-image", "image-to-image"}:
+            return {"data": [old, current], "has_more": False}
         return []
     monkeypatch.setattr(api, "_meshy_get", get)
     result = api.models(limit=1)["models"]
@@ -272,17 +280,16 @@ def test_task_card_uses_rig_result_when_model_urls_are_empty(api, monkeypatch):
 def test_gallery_dedup_prefers_owning_endpoint_animation_outputs(api, monkeypatch):
     monkeypatch.setattr(api, "_api_key", lambda: "offline-test-key")
     generic = {"id": _TASK, "type": "rig", "status": "SUCCEEDED", "created_at": 100,
-               "model_urls": {"glb": "https://assets.meshy.ai/bind-pose.glb"}}
-    rig = {**generic, "model_urls": None,
-           "result": {"rigged_character_glb_url": "https://assets.meshy.ai/bind-pose.glb",
+               "output": {"model_urls": {"glb": "https://assets.meshy.ai/bind-pose.glb"}}}
+    rig = {**generic,
+           "output": {"rigged_character_glb_url": "https://assets.meshy.ai/bind-pose.glb",
                       "basic_animations": {"walking_glb_url": "https://assets.meshy.ai/walking.glb"}}}
 
     def get(path, *_a, **_k):
-        endpoint = path.split("?")[0]
-        if endpoint == "/openapi/v2/text-to-3d":
-            return [generic]
-        if endpoint == "/openapi/v1/rigging":
-            return [rig]
+        if _task_filter(path) == "text-to-3d":
+            return {"data": [generic], "has_more": False}
+        if _task_filter(path) == "rig":
+            return {"data": [rig], "has_more": False}
         return []
 
     monkeypatch.setattr(api, "_meshy_get", get)
@@ -369,13 +376,12 @@ def test_image_download_rejects_missing_outputs_and_foreign_hosts_before_writing
     assert not api._saved_assets_root().exists()
 
 
-def test_image_lookup_uses_image_endpoint_response(api, monkeypatch):
-    """A generic route answers reshaped (no images); the record's own route has them."""
+def test_image_lookup_reads_v2_output(api, monkeypatch):
+    """The unified route returns the image files without a separate image task read."""
     monkeypatch.setattr(api, "_api_key", lambda: "offline-test-key")
     def get(path, *_a, **_k):
-        if path.startswith("/openapi/v1/text-to-image/"):
-            return {"id": _TASK, "type": "text-to-image", "image_urls": ["https://assets.meshy.ai/a.png"]}
-        return {"id": _TASK, "type": "text-to-image"}
+        assert path == f"/openapi/v2/tasks/{_TASK}"
+        return {"id": _TASK, "type": "text-to-image", "output": {"image_urls": ["https://assets.meshy.ai/a.png"]}}
     monkeypatch.setattr(api, "_meshy_get", get)
     monkeypatch.setattr(api, "_download", lambda _url, dest: dest.write_bytes(b"image"))
     assert len(api.save_images({"task": _TASK})["paths"]) == 1

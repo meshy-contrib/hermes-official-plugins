@@ -2,9 +2,7 @@
 
 Real router code over real HTTP: the router's API base and asset-host allowlist point at loopback servers
 (test-only monkeypatches), so redirects, Content-Length and streamed bodies are the real urllib paths. The
-stand-in follows Meshy's documented shapes (docs/openapi + the Meshy MCP server's endpoint notes): every
-task answers in full on its own route; the generic routes also answer for other tasks, reshaped without
-their files, except Creative Lab and Text to Motion, which answer only on their own routes.
+stand-in follows Meshy's v2 Tasks API and keeps Creative Lab on its own legacy routes.
 """
 
 from __future__ import annotations
@@ -13,6 +11,7 @@ import importlib.util
 import json
 import os
 import threading
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,22 +22,18 @@ from fastapi import HTTPException
 _SRC = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
 _KEY = "msy-test-not-a-real-key"
 _CL = ("figure", "lamp", "keychain", "fridge-magnet", "vinyl-figure", "brick-figure", "keycap", "fidget-pixel")
-# Meshy's task routes (Meshy MCP server utils/endpoints.js TASK_ENDPOINTS), by the record's ``type``.
-_ROUTES = {
-    "text-to-3d-preview": "/openapi/v2/text-to-3d", "image-to-3d": "/openapi/v1/image-to-3d",
-    "multi-image-to-3d": "/openapi/v1/multi-image-to-3d", "remesh": "/openapi/v1/remesh",
-    "retexture": "/openapi/v1/retexture", "rig": "/openapi/v1/rigging", "animate": "/openapi/v1/animations",
-    "text-to-image": "/openapi/v1/text-to-image", "image-to-image": "/openapi/v1/image-to-image",
-    "convert": "/openapi/v1/convert", "resize": "/openapi/v1/resize", "uv-unwrap": "/openapi/v1/uv-unwrap",
-    "print-repair": "/openapi/v1/print/repair", "print-split": "/openapi/v1/print/split",
-    "print-multi-color": "/openapi/v1/print/multi-color", "print-analyze": "/openapi/v1/print/analyze",
-    "text-to-motion": "/openapi/v1/text-to-motion",
+_TASKS = "/openapi/v2/tasks"
+_CREATIVE = {
     **{f"creative-lab-{p}-{s}": f"/openapi/creative-lab/{p}/v1/{s}" for p in _CL for s in ("prototype", "build")},
     "creative-lab-fidget-collapsible": "/openapi/creative-lab/fidget-collapsible/v1",
 }
-_GENERIC = {"/openapi/v2/text-to-3d", "/openapi/v1/image-to-3d", "/openapi/v1/multi-image-to-3d",
-            "/openapi/v1/retexture", "/openapi/v1/print/repair"}
-_FILES = ("model_urls", "result", "image_urls", "texture_urls", "thumbnail_url")
+_FILTERS = ("text-to-3d", "image-to-3d", "multi-image-to-3d", "remesh", "retexture", "rig", "animate",
+            "convert", "resize", "uv-unwrap", "print-repair", "print-split", "print-multi-color",
+            "text-to-image", "image-to-image")
+
+
+def _list_for(kind: str) -> str:
+    return f"{_TASKS}?type={kind}"
 
 
 def _tid(n: int) -> str:
@@ -84,18 +79,24 @@ class _Server:
 
 
 class _Meshy:
-    """api.meshy.ai + assets.meshy.ai stand-in. ``generic=False`` models routes that answer only their own type."""
+    """api.meshy.ai + assets.meshy.ai stand-in."""
 
     def __init__(self):
         self.tasks: dict[str, dict] = {}
         self.overrides: dict[str, tuple[int, dict, bytes]] = {}
         self.assets: dict[str, object] = {}
-        self.generic = True
         self.owner_key = _KEY
         self.server = _Server(self._handle)
 
     def add(self, task_type: str, n: int, **fields) -> str:
         task_id = _tid(n)
+        if task_type not in _CREATIVE:
+            inputs = {k: fields.pop(k) for k in ("prompt", "model_type", "ai_model", "texture_prompt") if k in fields}
+            output = {k: fields.pop(k) for k in ("model_urls", "image_urls", "texture_urls", "thumbnail_url", "part_count")
+                      if k in fields}
+            output.update(fields.pop("result", {}))
+            fields = {"input": inputs, "output": output if fields.get("status", "SUCCEEDED") == "SUCCEEDED" else None,
+                      **fields}
         self.tasks[task_id] = {"id": task_id, "type": task_type, "status": "SUCCEEDED", "progress": 100,
                                "created_at": 1_000 + n, **fields}
         return task_id
@@ -104,9 +105,12 @@ class _Meshy:
         return [p for p, _auth in self.server.hits if p.startswith("/openapi/")]
 
     def _handle(self, raw: str, headers):
-        path = raw.split("?", 1)[0]
-        if path in self.overrides:
-            return self.overrides[path]
+        path, _, query = raw.partition("?")
+        params = urllib.parse.parse_qs(query)
+        kind = params.get("type", [""])[0]
+        for candidate in (raw, _list_for(kind) if path == _TASKS and kind else path, path):
+            if candidate in self.overrides:
+                return self.overrides[candidate]
         if path.startswith("/assets/"):
             got = self.assets.get(path[len("/assets/"):], 404)
             if isinstance(got, int):
@@ -117,15 +121,20 @@ class _Meshy:
         route, _, last = path.rpartition("/")
         if last in self.tasks:
             row = self.tasks[last]
-            own = _ROUTES[row["type"]]
+            own = _CREATIVE.get(row["type"], _TASKS)
             if route == own:
                 return 200, {"Content-Type": "application/json"}, json.dumps(row).encode()
-            if self.generic and route in _GENERIC and not row["type"].startswith(("creative-lab-", "text-to-motion")):
-                shaped = {k: v for k, v in row.items() if k not in _FILES}
-                return 200, {"Content-Type": "application/json"}, json.dumps(shaped).encode()
             return 404, {}, b'{"message": "Not Found"}'
-        if path in _ROUTES.values():
-            rows = [r for r in self.tasks.values() if _ROUTES[r["type"]] == path]
+        if path == _TASKS:
+            if kind and kind not in _FILTERS:
+                return 400, {}, b'{"message": "Unknown task type"}'
+            types = ("text-to-3d", "text-to-3d-preview", "text-to-3d-refine") if kind == "text-to-3d" else (kind,)
+            rows = [r for r in self.tasks.values() if r["type"] not in _CREATIVE and (not kind or r["type"] in types)]
+            rows.sort(key=lambda r: r["created_at"], reverse=True)
+            size = int(params.get("page_size", ["10"])[0])
+            return 200, {"Content-Type": "application/json"}, json.dumps({"data": rows[:size], "has_more": len(rows) > size}).encode()
+        if path in _CREATIVE.values():
+            rows = [r for r in self.tasks.values() if _CREATIVE.get(r["type"]) == path]
             return 200, {"Content-Type": "application/json"}, json.dumps(rows).encode()
         return 404, {}, b'{"message": "Not Found"}'
 
@@ -192,17 +201,21 @@ _CASES = [  # type, fields, has_model
 ]
 
 
-@pytest.mark.parametrize("generic", [True, False], ids=["generic-routes", "own-routes-only"])
-def test_task_card_resolves_every_task_type_and_polls_with_one_call(api, meshy, generic):
-    meshy.generic = generic
+def test_task_card_resolves_every_task_type_and_polls_with_one_call(api, meshy):
     for n, (kind, fields, has_model) in enumerate(_CASES):
         fields = {k: ({f: _asset(meshy, f"{n}.{f}") for f in v} if k == "model_urls" else v) for k, v in fields.items()}
         task = meshy.add(kind, n, **fields)
+        meshy.server.hits.clear()
         got = api.task_state(task)
         assert (got["status"], got["type"], got["has_model"]) == ("SUCCEEDED", kind, has_model), kind
+        assert meshy.meshy_hits()[0] == f"{_TASKS}/{task}", kind
+        if kind not in _CREATIVE:
+            assert len(meshy.meshy_hits()) == 1, kind
+        else:
+            assert f"{_CREATIVE[kind]}/{task}" in meshy.meshy_hits(), kind
         meshy.server.hits.clear()
         api.task_state(task)  # the card's next poll: the owning route, once
-        assert meshy.meshy_hits() == [f"{_ROUTES[kind]}/{task}"], kind
+        assert meshy.meshy_hits() == [f"{_CREATIVE.get(kind, _TASKS)}/{task}"], kind
     convert = _tid(0)
     assert [f["format"] for f in api.formats(convert)["formats"]] == ["glb", "fbx"]
 
@@ -211,7 +224,8 @@ def test_unknown_task_is_404_and_a_retry_does_not_probe_again(api, meshy, monkey
     unknown = _tid(999)
     err = _status(api.task_state, unknown)
     assert (err.status_code, err.detail) == (404, "Meshy has no finished task with that id")
-    assert len(meshy.meshy_hits()) == len(set(_ROUTES.values()))  # every route once, never twice
+    assert set(meshy.meshy_hits()) == {f"{r}/{unknown}" for r in (_TASKS, *_CREATIVE.values())}
+    assert len(meshy.meshy_hits()) == 1 + len(_CREATIVE)
     meshy.server.hits.clear()
     assert _status(api.task_state, unknown).status_code == 404
     assert meshy.meshy_hits() == []  # the card's retry within the window costs no Meshy call
@@ -227,11 +241,10 @@ def test_unknown_task_is_404_and_a_retry_does_not_probe_again(api, meshy, monkey
 @pytest.mark.parametrize("status", [429, 500, 503])
 def test_meshy_outage_is_a_502_never_no_such_task(api, meshy, status):
     task = meshy.add("convert", 1, model_urls={"glb": _asset(meshy, "m.glb")})
-    meshy.overrides[f"/openapi/v1/image-to-3d/{task}"] = (status, {}, b"{}")
+    meshy.overrides[f"{_TASKS}/{task}"] = (status, {}, b"{}")
     assert _status(api.task_state, task).status_code == 502
-    # Outage in the probe of the remaining routes (own-route-only Meshy) is a 502 too, and not remembered.
-    meshy.generic = False
-    meshy.overrides = {f"/openapi/v1/uv-unwrap/{_tid(2)}": (status, {}, b"{}")}
+    # Outage in the Creative Lab fallback is also a 502, and not remembered.
+    meshy.overrides = {f"{_CREATIVE['creative-lab-lamp-build']}/{_tid(2)}": (status, {}, b"{}")}
     assert _status(api.task_state, _tid(2)).status_code == 502
     meshy.overrides = {}
     assert api.task_state(task)["has_model"]
@@ -249,7 +262,7 @@ def test_lookups_are_per_api_key(api, meshy, monkeypatch):
 def test_route_cache_is_bounded_and_safe_under_concurrent_polls(api, meshy, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     monkeypatch.setattr(api, "_ROUTE_CACHE_CAP", 3)
-    tasks = [meshy.add("resize", 10 + i, model_urls={"glb": _asset(meshy, "m.glb")}) for i in range(6)]
+    tasks = [meshy.add("creative-lab-lamp-build", 10 + i, model_urls={"glb": _asset(meshy, "m.glb")}) for i in range(6)]
     with ThreadPoolExecutor(max_workers=12) as pool:
         states = list(pool.map(api.task_state, tasks * 4))
     assert all(s["status"] == "SUCCEEDED" for s in states)
@@ -270,6 +283,34 @@ def test_progress_chip_and_gallery_cover_post_processing_and_creative_lab(api, m
     listed = {m["task_id"]: m for m in api.models(limit=10)["models"]}
     assert listed[converted]["task_type"] == "convert" and listed[converted]["glb_url"].endswith("c.glb")
     assert listed[figure]["task_type"] == "creative-lab-figure-build"
+
+
+def test_v2_gallery_reads_the_newest_page_per_type(api, meshy):
+    meshy.add("text-to-3d-preview", 24, model_urls={"glb": _asset(meshy, "older.glb")})
+    latest = meshy.add("text-to-3d-refine", 25, prompt="duck",
+                       model_urls={"glb": _asset(meshy, "duck.glb")}, thumbnail_url=_asset(meshy, "preview.png"))
+    rig = meshy.add("rig", 26, result={"rigged_character_glb_url": _asset(meshy, "rig.glb")})
+    animation = meshy.add("animate", 27, result={"animation_glb_url": _asset(meshy, "animation.glb")})
+    listed, failed = api._gallery_lists(("text-to-3d", "rigging", "animation", "text-to-image"), 1, _KEY)
+    assert failed == []
+    rows = dict(listed)
+    assert [r["id"] for r in rows["text-to-3d"]] == [latest]
+    assert rows["text-to-3d"][0]["prompt"] == "duck"
+    assert rows["text-to-3d"][0]["thumbnail_url"].endswith("preview.png")
+    assert rows["rigging"][0]["id"] == rig and api._result_urls(rows["rigging"][0])["glb"].endswith("rig.glb")
+    assert rows["animation"][0]["id"] == animation
+    assert api._result_urls(rows["animation"][0])["glb"].endswith("animation.glb")
+    assert rows["text-to-image"] == []
+    assert sorted(meshy.meshy_hits()) == sorted(
+        f"{_list_for(t)}&page_size=1&sort_by=-created_at" for t in ("text-to-3d", "rig", "animate", "text-to-image"))
+
+
+def test_named_creative_lab_progress_keeps_its_own_route(api, meshy):
+    kind = "creative-lab-lamp-prototype"
+    task = meshy.add(kind, 28, status="IN_PROGRESS", progress=25, prompt="lamp")
+    row, = api.active(tasks=f"{kind}:{task}")["tasks"]
+    assert (row["task_type"], row["progress"], row["prompt"]) == (kind, 25, "lamp")
+    assert meshy.meshy_hits() == [f"{_CREATIVE[kind]}/{task}"]
 
 
 def test_gallery_opens_the_glb_when_a_task_has_several_saved_formats(api, meshy):
@@ -320,7 +361,7 @@ def test_obj_material_redirect_off_the_asset_host_is_refused(api, meshy):
 
 def test_api_redirect_never_carries_the_key_to_another_host(api, meshy):
     task = _tid(41)
-    meshy.overrides[f"/openapi/v1/image-to-3d/{task}"] = _redirect_to(f"{meshy.foreign.url('localhost')}/steal")
+    meshy.overrides[f"{_TASKS}/{task}"] = _redirect_to(f"{meshy.foreign.url('localhost')}/steal")
     assert _status(api.task_state, task).status_code == 502
     assert meshy.foreign.hits == []
 
@@ -350,9 +391,9 @@ def test_meshy_answers_of_the_wrong_shape_never_raise(api, meshy):
     task = meshy.add("text-to-3d-preview", 50, progress="n/a", status="IN_PROGRESS", model_type="standard")
     assert api.task_state(task)["progress"] == 0
     assert api.actions(task)["balance"] is None
-    meshy.overrides["/openapi/v1/convert"] = (200, {}, b'["junk", 7, null]')
+    meshy.overrides[_list_for("convert")] = (200, {}, b'{"data": ["junk", 7, null], "has_more": false}')
     assert isinstance(api.models(limit=5)["models"], list)
-    meshy.overrides[f"/openapi/v1/image-to-3d/{_tid(51)}"] = (200, {}, b"<html>not json</html>")
+    meshy.overrides[f"{_TASKS}/{_tid(51)}"] = (200, {}, b"<html>not json</html>")
     assert _status(api.task_state, _tid(51)).status_code == 502
 
 
@@ -364,16 +405,16 @@ def test_a_task_without_a_glb_is_viewable_in_its_best_format(api, meshy):
     assert [r["glb_url"] for r in api.models(limit=60)["models"] if r["task_id"] == task] == [_asset(meshy, "c.fbx")]
 
 
-def test_a_rejected_key_is_a_permanent_4xx_and_a_plan_gated_route_is_not(api, meshy):
+def test_a_rejected_key_is_a_permanent_4xx_without_a_creative_lab_probe(api, meshy):
     task = meshy.add("convert", 8, model_urls={"glb": _asset(meshy, "m.glb")})
-    # A route this key's plan cannot read answers 403; the task is still found on its own route.
-    meshy.overrides[f"/openapi/v1/image-to-3d/{task}"] = (403, {}, b"{}")
     assert api.task_state(task)["has_model"]
     # A revoked key (401 everywhere): a 4xx the card stops on, never a 502 it retries forever.
     meshy.owner_key = "msy_revoked"
-    meshy.overrides = {f"/openapi/v1/image-to-3d/{_tid(9)}": (401, {}, b"{}")}
+    meshy.overrides = {f"{_TASKS}/{_tid(9)}": (401, {}, b"{}")}
+    meshy.server.hits.clear()
     err = _status(api.task_state, _tid(9))
     assert (err.status_code, err.detail) == (403, "Meshy rejected the API key")
+    assert meshy.meshy_hits() == [f"{_TASKS}/{_tid(9)}"]
 
 
 def test_a_refusal_on_every_route_is_meshys_403_never_no_such_task(api, meshy):
@@ -381,19 +422,16 @@ def test_a_refusal_on_every_route_is_meshys_403_never_no_such_task(api, meshy):
     # and it is never remembered as "no such task".
     refused = (403, {}, b'{"message": "ip_not_authorized: 203.0.113.9"}')
     task = _tid(11)
-    meshy.overrides = {f"{r}/{task}": refused for r in set(_ROUTES.values())}
+    meshy.overrides = {f"{_TASKS}/{task}": refused, _TASKS: refused}
     err = _status(api.task_state, task)
     assert err.status_code == 403 and "ip_not_authorized" in err.detail
     with api._ROUTE_LOCK:
         assert not api._MISS_CACHE
-    # An outage on one route outranks a refusal elsewhere: the card retries instead of stopping.
-    meshy.overrides[f"/openapi/v1/uv-unwrap/{task}"] = (503, {}, b"{}")
-    assert _status(api.task_state, task).status_code == 502
-    # The task's own route refusing after it was found is a 403 too, never a file-less generic record.
+    # A refusal after the task was found is a 403 too, never a file-less record.
     meshy.overrides = {}
     found = meshy.add("convert", 12, model_urls={"glb": _asset(meshy, "m.glb")})
     assert api.task_state(found)["has_model"]
-    meshy.overrides = {f"{_ROUTES['convert']}/{found}": refused}
+    meshy.overrides = {f"{_TASKS}/{found}": refused}
     assert _status(api.task_state, found).status_code == 403
 
 
@@ -406,8 +444,7 @@ def test_a_task_with_only_a_blend_still_offers_its_download(api, meshy):
 def test_a_plan_gated_route_never_turns_an_unknown_task_into_a_refusal(api, meshy):
     # One product route 403s for every id (the plan lacks it); a deleted task is still "no such task", cached.
     unknown = _tid(14)
-    meshy.overrides = {f"/openapi/v1/print/repair/{unknown}": (403, {}, b'{"message": "plan lacks endpoint"}')}
-    assert "/openapi/v1/print/repair" in _ROUTES.values()
+    meshy.overrides = {f"{_CREATIVE['creative-lab-lamp-build']}/{unknown}": (403, {}, b'{"message": "plan lacks endpoint"}')}
     assert _status(api.task_state, unknown).status_code == 404
     meshy.server.hits.clear()
     assert _status(api.task_state, unknown).status_code == 404
@@ -437,7 +474,7 @@ def test_progress_poll_retries_a_task_without_status(api, meshy):
 
 
 def test_progress_chip_reads_only_the_tasks_it_names(api, meshy):
-    """One Meshy read per named task on its own route, none when the chip watches nothing (was 17 list calls)."""
+    """One unified read per known v2 task, none when the chip watches nothing."""
     running = meshy.add("text-to-3d-preview", 30, status="IN_PROGRESS", progress=40, prompt="duck")
     done = meshy.add("rig", 31)
     rigged = meshy.add("rig", 32, status="PENDING", progress=0)
@@ -449,11 +486,12 @@ def test_progress_chip_reads_only_the_tasks_it_names(api, meshy):
         (rigged, "rigging", 0), (running, "text-to-3d", 40)]
     assert (got["done"], got["missing"]) == ([done], [_tid(33)])
     hits = meshy.meshy_hits()
-    assert f"/openapi/v2/text-to-3d/{running}" in hits and f"/openapi/v1/rigging/{done}" in hits
+    assert f"{_TASKS}/{running}" in hits and f"{_TASKS}/{done}" in hits
+    assert got["tasks"][1]["prompt"] == "duck"
     assert not any("page_size" in h or h.rstrip("/").endswith(("text-to-3d", "rigging")) for h in hits)
     meshy.server.hits.clear()
     api.active(tasks=f"text-to-3d:{running},any:{rigged}")
-    assert len(meshy.meshy_hits()) == 2  # the "any" task's route is cached after its first read
+    assert sorted(meshy.meshy_hits()) == sorted(f"{_TASKS}/{i}" for i in (running, rigged))
 
 
 @pytest.mark.parametrize("tasks", ["text-to-3d", f"Text:{_tid(1)}", f"text-to-3d:{_tid(1)}/../balance", "any:../../v1/balance",
@@ -465,9 +503,9 @@ def test_progress_chip_input_is_checked_before_any_meshy_call(api, meshy, tasks)
 
 def test_progress_chip_stops_on_a_refused_key_and_retries_an_outage(api, meshy):
     task = meshy.add("text-to-3d-preview", 34, status="IN_PROGRESS", progress=10)
-    meshy.overrides = {f"/openapi/v2/text-to-3d/{task}": (401, {}, b"{}")}
+    meshy.overrides = {f"{_TASKS}/{task}": (401, {}, b"{}")}
     assert _status(api.active, tasks=f"text-to-3d:{task}").status_code == 403  # permanent: the chip stops
-    meshy.overrides = {f"/openapi/v2/text-to-3d/{task}": (503, {}, b"{}")}
+    meshy.overrides = {f"{_TASKS}/{task}": (503, {}, b"{}")}
     assert api.active(tasks=f"text-to-3d:{task}")["failed"] == [task]  # transient: the chip retries that task
 
 
@@ -479,8 +517,7 @@ def test_one_tasks_failed_read_never_fails_the_others(api, meshy):
     down = meshy.add("remesh", 52, status="IN_PROGRESS", progress=20)
     named_wrong = meshy.add("text-to-3d-preview", 53, status="IN_PROGRESS", progress=60)
     plan_gated = (403, {}, b'{"message": "Your plan does not include this endpoint"}')
-    meshy.overrides = {f"/openapi/v1/print/split/{i}": plan_gated for i in (gated, named_wrong)}
-    meshy.overrides[f"/openapi/v1/remesh/{down}"] = (500, {}, b"{}")
+    meshy.overrides = {f"{_TASKS}/{gated}": plan_gated, f"{_TASKS}/{down}": (500, {}, b"{}")}
     got = api.active(tasks=f"text-to-3d:{good},print-split:{gated},remesh:{down},print-split:{named_wrong}")
     assert [(t["task_id"], t["task_type"], t["progress"]) for t in got["tasks"]] == [
         (named_wrong, "text-to-3d", 60), (good, "text-to-3d", 40)]
@@ -492,7 +529,8 @@ def test_one_tasks_failed_read_never_fails_the_others(api, meshy):
     assert [(t["task_id"], t["task_type"]) for t in got["tasks"]] == [(named_wrong, "text-to-3d")]
     # A refusal on the generic routes every plan reads is about the key or account: the whole poll stops.
     refused = (403, {}, b'{"message": "ip_not_authorized"}')
-    meshy.overrides = {f"{r}/{t}": refused for r in set(_ROUTES.values()) for t in (good, down)}
+    meshy.overrides = {f"{_TASKS}/{t}": refused for t in (good, down)}
+    meshy.overrides[_TASKS] = refused
     err = _status(api.active, tasks=f"text-to-3d:{good},any:{down}")
     assert err.status_code == 403 and "ip_not_authorized" in err.detail
 
@@ -500,19 +538,20 @@ def test_one_tasks_failed_read_never_fails_the_others(api, meshy):
 def test_a_refused_key_stops_the_chip_even_when_the_tasks_route_is_cached(api, meshy):
     """A card poll caches the task's route, so a later read skips the generic probe; an IP allowlist refusing every
     route must still fail the whole chip request, while a refusal on the task's own route alone stays that task's."""
-    task = meshy.add("convert", 54, status="IN_PROGRESS", progress=30)
+    task = meshy.add("creative-lab-lamp-build", 54, status="IN_PROGRESS", progress=30)
     other = meshy.add("text-to-3d-preview", 55, status="IN_PROGRESS", progress=50)
     assert api.task_state(task)["status"] == "IN_PROGRESS"  # route cached
-    meshy.overrides = {f"{_ROUTES['convert']}/{task}": (403, {}, b'{"message": "plan lacks convert"}')}
-    got = api.active(tasks=f"convert:{task},text-to-3d:{other}")
+    creative_task = f"{_CREATIVE['creative-lab-lamp-build']}/{task}"
+    meshy.overrides = {creative_task: (403, {}, b'{"message": "plan lacks Creative Lab"}')}
+    got = api.active(tasks=f"any:{task},text-to-3d:{other}")
     assert (got["failed"], [t["task_id"] for t in got["tasks"]]) == ([task], [other])
     # The same for a task whose own route is a generic one: one route refusing it is not the key.
     assert api.task_state(other)["status"] == "IN_PROGRESS"
-    meshy.overrides = {f"{_ROUTES['text-to-3d-preview']}/{other}": (403, {}, b'{"message": "file filtered"}')}
+    meshy.overrides = {f"{_TASKS}/{other}": (403, {}, b'{"message": "file filtered"}')}
     assert api.active(tasks=f"any:{other}")["failed"] == [other]
     refused = (403, {}, b'{"message": "ip_not_authorized"}')
-    meshy.overrides = {f"{r}/{t}": refused for r in set(_ROUTES.values()) for t in (task, other)}
-    for tasks in (f"convert:{task},text-to-3d:{other}", f"any:{task}", f"any:{other}"):
+    meshy.overrides = {creative_task: refused, f"{_TASKS}/{other}": refused, _TASKS: refused}
+    for tasks in (f"creative-lab-lamp-build:{task},text-to-3d:{other}", f"any:{task}", f"any:{other}"):
         err = _status(api.active, tasks=tasks)
         assert err.status_code == 403 and "ip_not_authorized" in err.detail, tasks
 
@@ -562,7 +601,7 @@ def test_progress_chip_finds_a_task_named_with_a_wrong_kind(api, meshy):
 
 
 def test_progress_chip_lookups_never_starve_the_shared_probe_slots(api, meshy, monkeypatch):
-    """Four lookups of ids no generic route knows run _task's own fan-out; they must finish, and a card's
+    """Four lookups of Creative Lab ids run _task's own fan-out; they must finish, and a card's
     lookup alongside them too (holding a shared slot while waiting for one deadlocked every probe).
 
     Fails instead of hanging if that deadlock returns: the slots are plain semaphores this test can flood open
@@ -571,7 +610,7 @@ def test_progress_chip_lookups_never_starve_the_shared_probe_slots(api, meshy, m
     slots = [threading.Semaphore(api._FANOUT), threading.Semaphore(api._FANOUT)]
     monkeypatch.setattr(api, "_FANOUT_SLOTS", slots[0])
     monkeypatch.setattr(api, "_ACTIVE_SLOTS", slots[1])
-    ids = [meshy.add("text-to-motion", 40 + i, status="IN_PROGRESS") for i in range(api._ACTIVE_MAX)]
+    ids = [meshy.add("creative-lab-lamp-build", 40 + i, status="IN_PROGRESS") for i in range(api._ACTIVE_MAX)]
     card = meshy.add("creative-lab-figure-build", 49, model_urls={"glb": _asset(meshy, "f.glb")})
     pool = ThreadPoolExecutor(max_workers=2)
     try:
@@ -596,8 +635,8 @@ def test_one_products_failed_list_never_fails_the_gallery(api, meshy):
     image = meshy.add("text-to-image", 71, image_urls=[_asset(meshy, "a.png")])
     meshy.add("creative-lab-lamp-build", 72, model_urls={"glb": _asset(meshy, "l.glb")})
     meshy.add("remesh", 73, model_urls={"glb": _asset(meshy, "r.glb")})
-    meshy.overrides = {_ROUTES["creative-lab-lamp-build"]: (403, {}, b'{"message": "Your plan does not include Creative Lab"}'),
-                       _ROUTES["remesh"]: (503, {}, b"{}")}
+    meshy.overrides = {_CREATIVE["creative-lab-lamp-build"]: (403, {}, b'{"message": "Your plan does not include Creative Lab"}'),
+                       _list_for("remesh"): (503, {}, b"{}")}
     got = api.models(limit=10)
     assert {m["task_id"] for m in got["models"]} == {shown, image}
     assert sorted((f["task_type"], f["error"]) for f in got["failed"]) == [
@@ -609,20 +648,20 @@ def test_one_products_failed_list_never_fails_the_gallery(api, meshy):
 
 def test_a_refused_key_or_a_total_outage_still_fails_the_gallery(api, meshy):
     meshy.add("text-to-3d-preview", 74, model_urls={"glb": _asset(meshy, "a.glb")})
-    meshy.overrides = {_ROUTES["remesh"]: (401, {}, b"{}")}
+    meshy.overrides = {_list_for("remesh"): (401, {}, b"{}")}
     err = _status(api.models, limit=10)
     assert (err.status_code, err.detail) == (502, "Meshy rejected the API key")
     # Both generic routes every plan reads refusing is the key's or the account's (an IP allowlist), not a product's.
     refused = (403, {}, b'{"message": "ip_not_authorized"}')
-    meshy.overrides = {_ROUTES["image-to-3d"]: refused, _ROUTES["text-to-3d-preview"]: refused}
+    meshy.overrides = {_list_for("image-to-3d"): refused, _list_for("text-to-3d"): refused}
     err = _status(api.models, limit=10)
     assert err.status_code == 502 and "ip_not_authorized" in err.detail
     # One of them alone (file filtering on that route) is that product's, as the task lookup treats it.
-    meshy.overrides = {_ROUTES["image-to-3d"]: refused}
+    meshy.overrides = {_list_for("image-to-3d"): refused}
     got = api.models(limit=10)
     assert len(got["models"]) == 1 and [f["task_type"] for f in got["failed"]] == ["image-to-3d"]
     # Nothing listed at all: the gallery says Meshy is down instead of showing an empty list with 29 notices.
-    meshy.overrides = {r: (503, {}, b"{}") for r in set(_ROUTES.values())}
+    meshy.overrides = {r: (503, {}, b"{}") for r in (_TASKS, *_CREATIVE.values())}
     assert _status(api.models, limit=10).detail == "Meshy API error 503"
 
 
@@ -634,13 +673,13 @@ def test_details_keeps_the_recorded_lineage_when_only_meshys_record_fails(api, m
     (api.data / "provenance.json").write_text(json.dumps(
         {task: {"tool": "meshy_creative_lab", "prompt": "a moon lamp", "session_id": "sess-1"}}), encoding="utf-8")
     assert api.details(task)["remote_error"] is None  # route cached
-    meshy.overrides = {f"{_ROUTES['creative-lab-lamp-build']}/{task}": (403, {}, b'{"message": "plan lacks Creative Lab"}')}
+    meshy.overrides = {f"{_CREATIVE['creative-lab-lamp-build']}/{task}": (403, {}, b'{"message": "plan lacks Creative Lab"}')}
     got = api.details(task)
     assert (got["prompt"], got["session_id"]) == ("a moon lamp", "sess-1")
     assert got["remote_error"] == "Meshy refused the request: plan lacks Creative Lab"
-    meshy.overrides = {f"{_ROUTES['creative-lab-lamp-build']}/{task}": (502, {}, b"{}")}
+    meshy.overrides = {f"{_CREATIVE['creative-lab-lamp-build']}/{task}": (502, {}, b"{}")}
     assert (api.details(task)["session_id"], api.details(task)["remote_error"]) == ("sess-1", "Meshy API error 502")
-    meshy.overrides = {f"{_ROUTES['creative-lab-lamp-build']}/{task}": (401, {}, b"{}")}
+    meshy.overrides = {f"{_CREATIVE['creative-lab-lamp-build']}/{task}": (401, {}, b"{}")}
     assert _status(api.details, task).detail == "Meshy rejected the API key"
 
 
@@ -664,7 +703,7 @@ def test_concurrent_lookups_of_an_unknown_task_probe_every_route_once_in_total(a
     with ThreadPoolExecutor(max_workers=4) as pool:
         codes = list(pool.map(lambda _i: ask(), range(4)))
     assert codes == [404] * 4
-    assert len(meshy.meshy_hits()) == len(set(_ROUTES.values()))
+    assert len(meshy.meshy_hits()) == 1 + len(_CREATIVE)
 
 
 def test_made_from_never_shows_a_type_named_project_or_credits_the_task_itself(api, meshy):
@@ -692,34 +731,27 @@ def test_made_from_never_shows_a_type_named_project_or_credits_the_task_itself(a
     assert (got["prompt"], got["prompt_from"]) == ("a small wooden barrel", None)
 
 
-def test_a_brief_miss_on_the_owning_route_never_hides_the_finished_model(api, meshy):
-    """A generic route knows a rig task but its own (rigging) route 404s once: the generic record lacks the files,
-    so it is never cached, and the next poll asks the owning route again and finds them."""
+def test_v2_rig_task_preserves_character_and_animation_files(api, meshy):
+    """The unified read includes the character and clips without rereading a product route."""
     task = meshy.add("rig", 40, result={"rigged_character_glb_url": _asset(meshy, "rig.glb")})
-    meshy.overrides = {f"/openapi/v1/rigging/{task}": (404, {}, b"{}")}
-    # Finished, files unknown: a 502 the card retries, never a final "SUCCEEDED, no model" that ends its polling.
-    assert _status(api.task_state, task).status_code == 502
-    assert _status(api.formats, task).status_code == 502
-    running = meshy.add("rig", 42, status="IN_PROGRESS", progress=50)
-    meshy.overrides[f"/openapi/v1/rigging/{running}"] = (404, {}, b"{}")
-    assert api.task_state(running)["progress"] == 50  # a running task's progress needs no files
-    meshy.overrides = {}
+    meshy.tasks[task]["output"]["basic_animations"] = {"walking_glb_url": _asset(meshy, "walking.glb")}
     assert api.task_state(task)["has_model"]
-    assert [f["format"] for f in api.formats(task)["formats"]] == ["glb"]
-    meshy.server.hits.clear()
-    api.task_state(task)  # now resolved: the owning route is cached, one call per poll
-    assert meshy.meshy_hits() == [f"/openapi/v1/rigging/{task}"]
+    assert [f["format"] for f in api.formats(task)["formats"]] == ["glb", "glb:walking"]
+    assert meshy.meshy_hits() == [f"{_TASKS}/{task}"] * 2
+    running = meshy.add("rig", 42, status="IN_PROGRESS", progress=50)
+    assert meshy.tasks[running]["output"] is None
+    assert api.task_state(running)["progress"] == 50
+    assert not api.task_state(running)["has_model"]
 
 
 def test_an_outage_during_the_lookup_never_caches_no_such_task(api, meshy):
-    """The cached route loses the task while another route is down: that read is a 502 (the card retries), and
-    no "no such task" verdict survives it, so the read after recovery asks Meshy and finds the task. A lookup
-    that reads every route and finds nothing still caches its 404."""
+    """A v2 outage is a 502, not a Creative Lab fallback or a cached miss."""
     task = meshy.add("image-to-3d", 41, status="IN_PROGRESS", progress=30)
     assert api.task_state(task)["status"] == "IN_PROGRESS"
-    meshy.overrides = {f"/openapi/v1/image-to-3d/{task}": (404, {}, b"{}"),
-                       f"/openapi/v2/text-to-3d/{task}": (503, {}, b"{}")}
+    meshy.overrides = {f"{_TASKS}/{task}": (503, {}, b"{}")}
+    meshy.server.hits.clear()
     assert _status(api.task_state, task).status_code == 502
+    assert meshy.meshy_hits() == [f"{_TASKS}/{task}"]
     meshy.overrides = {}
     meshy.server.hits.clear()
     assert api.task_state(task)["status"] == "IN_PROGRESS"

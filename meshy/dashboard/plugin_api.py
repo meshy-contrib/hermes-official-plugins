@@ -73,28 +73,22 @@ _ASSET_SCHEMES = frozenset({"https"})
 # Every route the plugin's tools create tasks on (the Meshy MCP server's TASK_ENDPOINTS): GET <route>/<id>
 # reads one task, GET <route> lists them. Creative Lab routes are per product AND stage.
 _CREATIVE_LAB = ("figure", "lamp", "keychain", "fridge-magnet", "vinyl-figure", "brick-figure", "keycap", "fidget-pixel")
-_TASK_ROUTES = {
-    "text-to-3d": "/openapi/v2/text-to-3d", "image-to-3d": "/openapi/v1/image-to-3d",
-    "multi-image-to-3d": "/openapi/v1/multi-image-to-3d", "remesh": "/openapi/v1/remesh",
-    "retexture": "/openapi/v1/retexture", "rigging": "/openapi/v1/rigging", "animation": "/openapi/v1/animations",
-    "text-to-image": "/openapi/v1/text-to-image", "image-to-image": "/openapi/v1/image-to-image",
-    "convert": "/openapi/v1/convert", "resize": "/openapi/v1/resize", "uv-unwrap": "/openapi/v1/uv-unwrap",
-    "print-repair": "/openapi/v1/print/repair", "print-split": "/openapi/v1/print/split",
-    "print-multi-color": "/openapi/v1/print/multi-color", "print-analyze": "/openapi/v1/print/analyze",
-    "text-to-motion": "/openapi/v1/text-to-motion",
+_TASKS_V2 = "/openapi/v2/tasks"
+_CREATIVE_ROUTES = {
     **{f"creative-lab-{p}-{stage}": f"/openapi/creative-lab/{p}/v1/{stage}"
        for p in _CREATIVE_LAB for stage in ("prototype", "build")},
     "creative-lab-fidget-collapsible": "/openapi/creative-lab/fidget-collapsible/v1",
 }
-# A record's ``type`` uses Meshy's API names; these differ from the route names above.
+# A record's ``type`` uses Meshy's API names; normalize those to the dashboard labels.
 _TYPE_ENDPOINT = {"rig": "rigging", "animate": "animation", "multi-color-print": "print-multi-color",
                   "text-to-3d-preview": "text-to-3d", "text-to-3d-refine": "text-to-3d"}
+_LIST_FILTER = {"rigging": "rig", "animation": "animate"}
 # Types whose output is a 3D model, for the gallery (newest-first per type; merged and re-sorted below).
 _MODEL_TYPES = ("text-to-3d", "image-to-3d", "multi-image-to-3d", "remesh", "retexture", "rigging", "animation",
                 "convert", "resize", "uv-unwrap", "print-repair", "print-split", "print-multi-color",
-                *(t for t in _TASK_ROUTES if t.startswith("creative-lab-") and not t.endswith("-prototype")))
-_MODEL_ENDPOINTS = tuple((t, _TASK_ROUTES[t]) for t in _MODEL_TYPES)
-_IMAGE_ENDPOINTS = tuple((t, _TASK_ROUTES[t]) for t in ("text-to-image", "image-to-image"))
+                *(t for t in _CREATIVE_ROUTES if not t.endswith("-prototype")))
+_IMAGE_TYPES = ("text-to-image", "image-to-image")
+_GENERIC_LIST_TYPES = ("image-to-3d", "text-to-3d")
 # Meshy allows 20 requests/s per key: list and probe fan-outs share this many in-flight calls (_FANOUT_SLOTS),
 # and the progress chip's per-task reads get as many slots of their own (_ACTIVE_SLOTS).
 _FANOUT = 4
@@ -169,8 +163,7 @@ def _meshy_get(path: str, key: str, timeout: float = 15.0):
 
 
 class _KeyRefused(HTTPException):
-    """Meshy refused this key or account outright (401, or a 403 on the generic routes every plan reads): no task
-    read can succeed until the user fixes it, unlike a refusal on one product route."""
+    """Meshy refused the key or account, not just an individual task."""
 
 
 _KEY_REJECTED = "Meshy rejected the API key"
@@ -315,28 +308,48 @@ def _credits_by_task(key: str) -> dict[str, int]:
             if isinstance(r, dict) and r.get("task_id") and isinstance(r.get("consumed_credits"), (int, float))}
 
 
-def _gallery_lists(endpoints, limit: int, key: str) -> tuple[list[tuple[str, object]], list[dict]]:
+def _v2_task_row(row: dict) -> dict:
+    inputs = row.get("input")
+    output = row.get("output")
+    fields = output if isinstance(output, dict) else {}
+    normalized = {**(inputs if isinstance(inputs, dict) else {}), **fields, **row}
+    if row.get("type") in ("rig", "animate", "text-to-motion"):
+        normalized["result"] = fields
+    return normalized
+
+
+def _task_list(task_type: str, limit: int, key: str):
+    params = {"page_size": limit, "sort_by": "-created_at"}
+    if route := _CREATIVE_ROUTES.get(task_type):
+        return _meshy_get(f"{route}?{urllib.parse.urlencode(params)}", key)
+    query = urllib.parse.urlencode({"type": _LIST_FILTER.get(task_type, task_type), **params})
+    page = _meshy_get(f"{_TASKS_V2}?{query}", key)
+    # The gallery samples only the newest page of each type.
+    rows = page.get("data") if isinstance(page, dict) else None
+    return [_v2_task_row(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def _gallery_lists(task_types, limit: int, key: str) -> tuple[list[tuple[str, object]], list[dict]]:
     """Each product's newest tasks, plus ``failed`` (``{"task_type", "error"}``) for the products whose list read
     failed: a plan-gated product (403) or one route's outage never hides the others. Only a refusal of the key
-    itself (401, or 403 on both generic routes every plan reads) fails the gallery, and so does every list failing."""
-    lists = _fan_out(lambda e: _meshy_get(f"{e[1]}?page_size={limit}&sort_by=-created_at", key), endpoints)
-    generic = {_TASK_ROUTES[t] for t in _PROBE_FIRST}
+    itself (401, or 403 on both generic task types) fails the gallery, and so does every list failing."""
+    lists = _fan_out(lambda t: _task_list(t, limit, key), task_types)
     listed: list[tuple[str, object]] = []
     failed: list[tuple[str, Exception]] = []
     generic_refusals = []
-    for (task_type, path), future in zip(endpoints, lists):
+    for task_type, future in zip(task_types, lists):
         try:
             listed.append((task_type, future.result()))
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
                 raise _meshy_error(exc) from exc
-            if exc.code == 403 and path in generic:
+            if exc.code == 403 and task_type in _GENERIC_LIST_TYPES:
                 generic_refusals.append(exc)
             if exc.code not in (404, 405):  # a route this account does not have, or that does not list
                 failed.append((task_type, exc))
         except (urllib.error.URLError, OSError, ValueError) as exc:
             failed.append((task_type, exc))
-    if len(generic_refusals) == len(generic):  # both refusing is the key or account (an IP allowlist), as in _task
+    if len(generic_refusals) == len(_GENERIC_LIST_TYPES):
         raise _meshy_error(generic_refusals[0]) from generic_refusals[0]
     if failed and not listed:
         raise _meshy_error(failed[0][1]) from failed[0][1]
@@ -351,8 +364,8 @@ def models(limit: int | None = Query(None, ge=1, le=60)):
         return {"configured": False, "models": [], "failed": []}
     merged: list[dict] = []
     records: dict[str, tuple[str, dict]] = {}
-    endpoints = (*_MODEL_ENDPOINTS, *_IMAGE_ENDPOINTS)
-    listed, failed = _gallery_lists(endpoints, limit, key)
+    task_types = (*_MODEL_TYPES, *_IMAGE_TYPES)
+    listed, failed = _gallery_lists(task_types, limit, key)
     for task_type, rows in listed:
         for row in rows if isinstance(rows, list) else []:
             if not isinstance(row, dict) or row.get("status") != "SUCCEEDED":
@@ -366,7 +379,7 @@ def models(limit: int | None = Query(None, ge=1, le=60)):
                 records[task_id] = (task_type, row)
     for task_type, row in records.values():
         owner = _TYPE_ENDPOINT.get(row.get("type"), row.get("type"))
-        label_type = owner if owner in {t for t, _ in (*_MODEL_ENDPOINTS, *_IMAGE_ENDPOINTS)} else task_type
+        label_type = owner if owner in task_types else task_type
         urls = _result_urls(row)
         # A rig's bind-pose character sits still; its walking clip shows what the rig is for.
         clips = [u for k, u in sorted(urls.items()) if k.startswith("glb:")]
@@ -376,7 +389,7 @@ def models(limit: int | None = Query(None, ge=1, le=60)):
         expires = row.get("expires_at")
         merged.append({"task_id": row.get("id"), "task_type": label_type, "prompt": row.get("prompt") or _clip_label(urls),
                        "created_at": row.get("created_at"), "finished_at": row.get("finished_at"), "thumbnail_url": row.get("thumbnail_url"),
-                       "glb_url": glb, "kind": "image" if task_type in {t for t, _ in _IMAGE_ENDPOINTS} else "model",
+                       "glb_url": glb, "kind": "image" if task_type in _IMAGE_TYPES else "model",
                        "image_urls": images, "expires_at": expires,
                        "expired": isinstance(expires, (int, float)) and 0 < expires <= time.time() * 1000,
                        "credits": row.get("consumed_credits")})
@@ -652,7 +665,7 @@ def _format_sort_key(key: str) -> tuple[int, str]:
     return (_FORMAT_ORDER.index(base) if base in _FORMAT_ORDER else 99, clip or "")
 
 
-# Resolved task routes, so polling a task costs one Meshy call instead of a probe of every route, and recent
+# Resolved Creative Lab routes, so polling one costs a single read instead of a probe, and recent
 # "no such task" verdicts, so a card for a deleted task does not re-probe on every retry. Keyed by (key
 # fingerprint, task id): one dashboard process serves several profiles, each with its own key. Touched from
 # request threads, so every read and write holds _ROUTE_LOCK (no I/O under it).
@@ -661,16 +674,6 @@ _ROUTE_CACHE: dict[tuple[str, str], str] = {}
 _MISS_CACHE: dict[tuple[str, str], float] = {}
 _ROUTE_CACHE_CAP = 1024
 _MISS_TTL_S = 30.0
-# Meshy's generic GET routes answer for a task of (almost) any type, reshaped for that route; the record's own
-# ``type`` names the route with its full result (the Meshy MCP server's PROBE_TASK_TYPES note). Creative Lab
-# and Text to Motion answer only on their own routes, and the rest are probed too in case a route stops
-# answering generically.
-_PROBE_FIRST = ("image-to-3d", "text-to-3d")
-
-
-def _route_for(task_type: object) -> str | None:
-    name = str(task_type or "").strip().lower()
-    return _TASK_ROUTES.get(_TYPE_ENDPOINT.get(name, name))
 
 
 def _task_at(route: str, task_id: str, key: str) -> dict | None:
@@ -688,7 +691,9 @@ def _task_at(route: str, task_id: str, key: str) -> dict | None:
         raise _meshy_error(exc) from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
         raise _meshy_error(exc) from exc
-    return row if isinstance(row, dict) and row.get("id") == task_id else None
+    if isinstance(row, dict) and row.get("id") == task_id:
+        return _v2_task_row(row) if route == _TASKS_V2 else row
+    return None
 
 
 def _forget(slot: tuple[str, str]) -> None:
@@ -712,33 +717,16 @@ def _remember(slot: tuple[str, str], route: str | None) -> None:
             cache.pop(next(iter(cache)))
 
 
-def _owned(row: dict, route: str, task_id: str, key: str) -> tuple[dict, str | None]:
-    """Re-read a task found on a generic route from its own route, which carries its files. When the own route does
-    not answer, the generic record lacks the files: a running or failed task still gets it (status and progress
-    are all a card reads) with route None, so it is never cached and the next read asks the own route again; a
-    finished one is a 502, because its record without files would show a finished task with no model."""
-    own = _route_for(row.get("type"))
-    if own and own != route:
-        owned = _task_at(own, task_id, key)
-        if owned is None:
-            if str(row.get("status") or "").upper() == "SUCCEEDED":
-                # Finished, but its files are only on the route that missed: "no model" is unknown, not known, and
-                # a card stops polling on a final status, so answer an outage it retries instead.
-                raise HTTPException(status_code=502, detail="Meshy did not return this task's files; try again")
-            return row, None
-        return owned, own
-    return row, route
-
-
-def _whose_refusal(exc: HTTPException, route: str, task_id: str, key: str) -> HTTPException:
-    """A 403 on a task's known route: the key's or account's (_KeyRefused) when a generic route, which every plan
-    reads, refuses too; otherwise only this task's (its own route is plan-gated) and ``exc`` stands."""
-    generic = next(r for r in (_TASK_ROUTES[t] for t in _PROBE_FIRST) if r != route)
+def _whose_refusal(exc: HTTPException, key: str) -> HTTPException:
+    """Distinguish a refusal of this task from a refusal of the key or account."""
     try:
-        _task_at(generic, task_id, key)
-    except HTTPException as again:
-        if again.status_code == 403:
-            return again if isinstance(again, _KeyRefused) else _KeyRefused(status_code=403, detail=again.detail)
+        _meshy_get(f"{_TASKS_V2}?page_size=1", key)
+    except urllib.error.HTTPError as again:
+        if again.code in (401, 403):
+            detail = _KEY_REJECTED if again.code == 401 else exc.detail
+            return _KeyRefused(status_code=403, detail=detail)
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
     return exc
 
 
@@ -749,8 +737,8 @@ def _task_slot(task_id: str, key: str) -> tuple[str, str]:
     return hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:16], task_id
 
 
-def _task(task_id: str, key: str) -> dict:
-    """The task record (signed ``model_urls`` / ``result`` / ``image_urls``) from the route that owns it."""
+def _task(task_id: str, key: str, *, refresh: bool = False) -> dict:
+    """The task record from v2 or, for Creative Lab, its own route."""
     if not _TASK_ID.fullmatch(task_id or ""):
         raise HTTPException(status_code=400, detail="not a Meshy task id")
     slot = _task_slot(task_id, key)
@@ -758,14 +746,12 @@ def _task(task_id: str, key: str) -> dict:
         lock = _PROBE_LOCKS.setdefault(slot, threading.Lock())
         while len(_PROBE_LOCKS) > _ROUTE_CACHE_CAP:
             _PROBE_LOCKS.pop(next(iter(_PROBE_LOCKS)))
-    # One lookup per task at a time: a card mounting twice, the chip and a retry asking together would each fan
-    # out over every route (~34 reads) for an unknown id, past Meshy's 20 req/s, and get 429s. Waiters reuse the
-    # first one's cached route or miss instead.
+    # Serialize lookups of one ID so concurrent card polls share the Creative Lab route or miss.
     with lock:
-        return _task_locked(slot, task_id, key)
+        return _task_locked(slot, task_id, key, refresh=refresh)
 
 
-def _task_locked(slot: tuple[str, str], task_id: str, key: str) -> dict:
+def _task_locked(slot: tuple[str, str], task_id: str, key: str, *, refresh: bool) -> dict:
     with _ROUTE_LOCK:
         cached = _ROUTE_CACHE.get(slot)
         missed = _MISS_CACHE.get(slot, 0.0) > time.monotonic()
@@ -775,50 +761,48 @@ def _task_locked(slot: tuple[str, str], task_id: str, key: str) -> dict:
         except _KeyRefused:
             raise
         except HTTPException as exc:
-            refusal = exc if exc.status_code != 403 else _whose_refusal(exc, cached, task_id, key)
-            if refusal is exc:
-                raise
-            raise refusal from exc
+            if exc.status_code == 403:
+                refusal = _whose_refusal(exc, key)
+                if refusal is not exc:
+                    raise refusal from exc
+            raise
         if row is not None:
             return row
         _forget(slot)  # deleted, no longer this key's, or a brief miss: probe again below
-    elif missed:
+    elif missed and not refresh:
         raise HTTPException(status_code=404, detail="Meshy has no finished task with that id")
-    probe = [_TASK_ROUTES[t] for t in _PROBE_FIRST]
-    refused = []  # every plan reads the generic routes, so their refusal is about the key or the account
-    for route in probe:
-        try:
-            row = _task_at(route, task_id, key)
-        except HTTPException as exc:
-            if exc.status_code != 403 or isinstance(exc, _KeyRefused):
-                raise
-            refused.append(exc)  # the task may still be on its own route
-            continue
-        if row is not None:
-            row, route = _owned(row, route, task_id, key)
-            if route:
-                _remember(slot, route)
-            return row
-    rest = [r for r in dict.fromkeys(_TASK_ROUTES.values()) if r not in probe]
-    errors = []
-    for route, found in zip(rest, _fan_out(lambda r: _task_at(r, task_id, key), rest)):
+    try:
+        row = _task_at(_TASKS_V2, task_id, key)
+    except _KeyRefused:
+        raise
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            refusal = _whose_refusal(exc, key)
+            if refusal is not exc:
+                raise refusal from exc
+        raise
+    if row is not None:
+        if missed:
+            with _ROUTE_LOCK:
+                _MISS_CACHE.pop(slot, None)
+        return row
+    # Creative Lab task IDs are not readable in v2.
+    routes = tuple(r for r in _CREATIVE_ROUTES.values() if r != cached)
+    outage = None
+    for route, found in zip(routes, _fan_out(lambda r: _task_at(r, task_id, key), routes)):
         try:
             row = found.result()
+        except _KeyRefused:
+            raise
         except HTTPException as exc:
-            errors.append(exc)
+            if exc.status_code >= 500 and outage is None:
+                outage = exc
             continue
         if row is not None:
-            row, route = _owned(row, route, task_id, key)
-            if route:
-                _remember(slot, route)
+            _remember(slot, route)
             return row
-    # An outage (the card retries) outranks a refusal (the card stops); neither is remembered as a miss. A
-    # refusal only on other routes is a plan-gated product, not this task: "no such task" as before.
-    outage = next((e for e in errors if e.status_code >= 500), None)
     if outage:
         raise outage
-    if refused:
-        raise _KeyRefused(status_code=403, detail=refused[0].detail)
     _remember(slot, None)
     raise HTTPException(status_code=404, detail="Meshy has no finished task with that id")
 
@@ -1146,8 +1130,7 @@ def task_state(task: str):
 
 
 # In-flight tasks for the Desktop progress chip. The renderer names the tasks it saw this profile's tools start
-# (``kind:id``, kind = a ``_TASK_ROUTES`` name or a record ``type``), so a poll costs one Meshy read per running task
-# and nothing when none runs. Listing every route instead cost 17 calls per 4 s poll (Meshy allows 20/s per key).
+# (``kind:id``), so a poll costs one Meshy read per running task and nothing when none runs.
 _ACTIVE_STATUSES = ("PENDING", "IN_PROGRESS")
 _ACTIVE_MAX = 8
 _ACTIVE_ITEM = re.compile(r"([a-z0-9-]{1,48}):([0-9a-f][0-9a-f-]{15,63})")
@@ -1159,21 +1142,18 @@ def _active_wanted(tasks: str) -> list[tuple[str, str]]:
         m = _ACTIVE_ITEM.fullmatch(item)
         if not m:
             raise HTTPException(status_code=400, detail="tasks must be kind:task_id pairs")
-        # A kind with no route (a status call's wrong task_type; Meshy's server tolerates those) is found by lookup.
-        wanted.setdefault(m.group(2), m.group(1) if _route_for(m.group(1)) else "any")
+        wanted.setdefault(m.group(2), m.group(1))
     if len(wanted) > _ACTIVE_MAX:
         raise HTTPException(status_code=400, detail=f"at most {_ACTIVE_MAX} tasks")
     return [(kind, task_id) for task_id, kind in wanted.items()]
 
 
 def _active_read(kind: str, task_id: str, key: str) -> dict | None:
-    """The task from its own route, else by lookup (cached after the first read): "any" (a status call that named
-    no type) goes straight to the lookup, and so does a named route that does not know the task or refuses it. A
-    status call's ``task_type`` can be a real route name and still be wrong, and Meshy's server accepts that."""
+    """Read v2 tasks directly; Creative Lab tasks still have their own routes."""
     with _ACTIVE_SLOTS:
-        if kind != "any":
+        if route := _CREATIVE_ROUTES.get(kind):
             try:
-                row = _task_at(_route_for(kind), task_id, key)
+                row = _task_at(route, task_id, key)
             except _KeyRefused:
                 raise
             except HTTPException as exc:
@@ -1181,13 +1161,11 @@ def _active_read(kind: str, task_id: str, key: str) -> dict | None:
                     raise
                 row = None  # a plan-gated product route, or the wrong one: the lookup decides
             if row is not None:
-                # A named poll can see a new task before the card's cached 404 expires.
-                # Don't cache this route: generic endpoints can return another kind's task.
-                with _ROUTE_LOCK:
-                    _MISS_CACHE.pop(_task_slot(task_id, key), None)
+                _remember(_task_slot(task_id, key), route)
                 return row
         try:
-            return _task(task_id, key)
+            # A named poll can see a new task before the card's cached 404 expires.
+            return _task(task_id, key, refresh=kind != "any")
         except HTTPException as exc:
             if exc.status_code == 404:
                 return None
